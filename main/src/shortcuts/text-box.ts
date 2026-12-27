@@ -1,6 +1,7 @@
 import { uIOhook, UiohookKey as Key } from "uiohook-napi";
 import process from "process";
 import type { HostClipboard } from "./HostClipboard";
+import type { GameWindow } from "../windowing/GameWindow";
 import type { OverlayWindow } from "../windowing/OverlayWindow";
 
 const PLACEHOLDER_LAST = "@last";
@@ -13,28 +14,33 @@ const AUTO_CLEAR = [
   "/", // Command
 ];
 
-export function typeInChat(
+export async function typeInChat(
   text: string,
   send: boolean,
   clipboard: HostClipboard,
+  game: GameWindow,
 ) {
-  clipboard.restoreShortly((clipboard) => {
+  const reply = text.startsWith(PLACEHOLDER_LAST);
+  const targetLast = text.endsWith(PLACEHOLDER_LAST);
+  if (reply) {
+    text = text.slice(`${PLACEHOLDER_LAST} `.length);
+  } else if (targetLast) {
+    text = text.slice(0, -PLACEHOLDER_LAST.length);
+  }
+
+  return await clipboard.pasteText(text, () => {
+    if (!game.isActive) return;
     const modifiers = process.platform === "darwin" ? [Key.Meta] : [Key.Ctrl];
 
-    if (text.startsWith(PLACEHOLDER_LAST)) {
-      text = text.slice(`${PLACEHOLDER_LAST} `.length);
-      clipboard.writeText(text);
+    if (reply) {
       uIOhook.keyTap(Key.Enter, modifiers);
-    } else if (text.endsWith(PLACEHOLDER_LAST)) {
-      text = text.slice(0, -PLACEHOLDER_LAST.length);
-      clipboard.writeText(text);
+    } else if (targetLast) {
       uIOhook.keyTap(Key.Enter, modifiers);
       uIOhook.keyTap(Key.Home);
       // press twice to focus input when using controller
       uIOhook.keyTap(Key.Home);
       uIOhook.keyTap(Key.Delete);
     } else {
-      clipboard.writeText(text);
       uIOhook.keyTap(Key.Enter);
       if (!AUTO_CLEAR.includes(text[0])) {
         uIOhook.keyTap(Key.A, modifiers);
@@ -54,14 +60,13 @@ export function typeInChat(
   });
 }
 
-export function stashSearch(
+export async function stashSearch(
   text: string,
   clipboard: HostClipboard,
   overlay: OverlayWindow,
 ) {
-  clipboard.restoreShortly((clipboard) => {
+  return await clipboard.pasteText(text, () => {
     overlay.assertGameActive();
-    clipboard.writeText(text);
     uIOhook.keyTap(Key.F, [Key.Ctrl]);
 
     uIOhook.keyTap(Key.V, [

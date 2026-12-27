@@ -1,9 +1,9 @@
 // @ts-check
 import child_process from 'child_process'
-import electron from 'electron'
 import esbuild from 'esbuild'
 
 const isDev = !process.argv.includes('--prod')
+const electron = isDev ? (await import('electron')).default : undefined
 
 const electronRunner = (() => {
   /** @type {child_process.ChildProcess | null} */

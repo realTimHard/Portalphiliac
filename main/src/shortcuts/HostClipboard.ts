@@ -1,4 +1,5 @@
-import { clipboard, Clipboard } from "electron";
+import type { Clipboard } from "electron";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "../RemoteLogger";
 
 const POLL_DELAY = 48;
@@ -11,95 +12,73 @@ const POLL_LIMIT = 500;
 const RESTORE_AFTER = 120;
 
 export class HostClipboard {
-  private pollPromise?: Promise<string>;
-  private elapsed = 0;
+  private busy = false;
   private shouldRestore = false;
   private initialDelay = POLL_DELAY;
 
-  private isRestored = true;
-
-  get isPolling() {
-    return this.pollPromise != null;
-  }
-
-  constructor(private logger: Logger) {}
+  constructor(
+    private logger: Pick<Logger, "write">,
+    private clipboard: Pick<Clipboard, "readText" | "writeText">,
+  ) {}
 
   updateOptions(restoreClipboard: boolean) {
     this.shouldRestore = restoreClipboard;
   }
 
-  async readItemText(): Promise<string> {
-    this.elapsed = 0;
-    if (this.pollPromise) {
-      return await this.pollPromise;
+  // A second shortcut must not overwrite a pending copy, paste or restore.
+  private async runExclusive<T>(operation: () => Promise<T>) {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      return await operation();
+    } catch {
+      this.logger.write("warn [Clipboard] Clipboard operation failed.");
+    } finally {
+      this.busy = false;
     }
-
-    let textBefore = clipboard.readText();
-    if (isPoeItem(textBefore)) {
-      textBefore = "";
-      if (process.platform !== "linux") {
-        clipboard.writeText("");
-      } else {
-        // workaround KDE's "Prevent empty clipboard" feature
-        // see https://github.com/SnosMe/awakened-poe-trade/issues/1790#issuecomment-4062830614 (please don't comment on, add issue in EE2 if discussion is requested)
-        clipboard.writeText(`__EE2_FORCE_EMPTY_${Date.now()}`);
-      }
-    } else if (process.platform === "linux") {
-      // workaround bug in Proton 10+ https://github.com/SnosMe/awakened-poe-trade/issues/1846 (please don't comment on, add issue in EE2 if discussion is requested)
-      clipboard.writeText(`__EE2_FORCE_EMPTY_${Date.now()}`);
-    }
-
-    this.pollPromise = new Promise((resolve, reject) => {
-      const poll = () => {
-        const textAfter = clipboard.readText();
-
-        if (isPoeItem(textAfter)) {
-          if (this.shouldRestore) {
-            clipboard.writeText(textBefore);
-          }
-          this.pollPromise = undefined;
-          resolve(textAfter);
-        } else {
-          this.elapsed += POLL_DELAY;
-          if (this.elapsed < POLL_LIMIT) {
-            setTimeout(poll, POLL_DELAY);
-          } else {
-            if (this.shouldRestore) {
-              clipboard.writeText(textBefore);
-            }
-            this.pollPromise = undefined;
-
-            if (!isPoeItem(textAfter)) {
-              this.logger.write("warn [ClipboardPoller] No item text found.");
-            }
-            reject(new Error("Reading clipboard timed out"));
-          }
-        }
-      };
-      setTimeout(poll, this.initialDelay);
-    });
-
-    return await this.pollPromise;
   }
 
-  // when `shouldRestore` is false, this function continues
-  // to work as a throttler for callback
-  restoreShortly(cb: (clipboard: Clipboard) => void) {
-    // Not only do we not overwrite the clipboard, but we don't exec callback.
-    // This throttling helps against disconnects from "Too many actions".
-    if (!this.isRestored) {
-      return;
-    }
-
-    this.isRestored = false;
-    const saved = clipboard.readText();
-    cb(clipboard);
-    setTimeout(() => {
-      if (this.shouldRestore) {
-        clipboard.writeText(saved);
+  async readItemText(copyItem: () => boolean) {
+    return await this.runExclusive(async () => {
+      const before = await this.clipboard.readText();
+      const staleItem = isPoeItem(before);
+      const restore = this.shouldRestore;
+      if (process.platform === "linux") {
+        // KDE and Proton may ignore empty clipboard writes.
+        await this.clipboard.writeText(`__EE2_FORCE_EMPTY_${Date.now()}`);
+      } else if (staleItem) {
+        await this.clipboard.writeText("");
       }
-      this.isRestored = true;
-    }, RESTORE_AFTER);
+
+      try {
+        // Electron 44+ writes asynchronously. Clear stale data before Ctrl+C.
+        if (!copyItem()) return;
+        for (let elapsed = 0; elapsed < POLL_LIMIT; elapsed += POLL_DELAY) {
+          await delay(elapsed === 0 ? this.initialDelay : POLL_DELAY);
+          const text = await this.clipboard.readText();
+          if (isPoeItem(text)) return text;
+        }
+        this.logger.write("warn [ClipboardPoller] No item text found.");
+      } finally {
+        if (restore) await this.clipboard.writeText(staleItem ? "" : before);
+      }
+    });
+  }
+
+  async pasteText(text: string, paste: () => void) {
+    return await this.runExclusive(async () => {
+      const saved = this.shouldRestore
+        ? await this.clipboard.readText()
+        : undefined;
+      await this.clipboard.writeText(text);
+      try {
+        paste();
+        // Keep throttling repeated chat commands even when restore is off.
+        await delay(RESTORE_AFTER);
+      } finally {
+        if (saved !== undefined) await this.clipboard.writeText(saved);
+      }
+    });
   }
 
   updateDelay(delay: number) {

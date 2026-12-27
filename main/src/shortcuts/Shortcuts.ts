@@ -1,4 +1,4 @@
-import { screen, globalShortcut } from "electron";
+import { clipboard, screen, globalShortcut } from "electron";
 import { uIOhook, UiohookKey, UiohookWheelEvent } from "uiohook-napi";
 import {
   isModKey,
@@ -56,7 +56,7 @@ export class Shortcuts {
     private ocrWorker: OcrWorker,
   ) {
     this.areaTracker = new WidgetAreaTracker(server, overlay);
-    this.clipboard = new HostClipboard(logger);
+    this.clipboard = new HostClipboard(logger, clipboard);
 
     this.poeWindow.on("active-change", (isActive) => {
       process.nextTick(() => {
@@ -192,7 +192,12 @@ export class Shortcuts {
             this.areaTracker.removeListeners();
             this.overlay.toggleActiveState();
           } else if (entry.action.type === "paste-in-chat") {
-            typeInChat(entry.action.text, entry.action.send, this.clipboard);
+            typeInChat(
+              entry.action.text,
+              entry.action.send,
+              this.clipboard,
+              this.poeWindow,
+            );
           } else if (entry.action.type === "trigger-event") {
             this.server.sendEventTo("broadcast", {
               name: "MAIN->CLIENT::widget-action",
@@ -206,8 +211,18 @@ export class Shortcuts {
             const pressPosition = screen.getCursorScreenPoint();
 
             this.clipboard
-              .readItemText()
+              .readItemText(() => {
+                if (!this.poeWindow.isActive) return false;
+                pressKeysToCopyItemText(
+                  entry.keepModKeys
+                    ? entry.shortcut.split(" + ").filter((key) => isModKey(key))
+                    : undefined,
+                  this.gameConfig.showModsKey,
+                );
+                return true;
+              })
               .then((clipboard) => {
+                if (clipboard === undefined) return;
                 this.areaTracker.removeListeners();
                 this.server.sendEventTo("last-active", {
                   name: "MAIN->CLIENT::item-text",
@@ -223,13 +238,6 @@ export class Shortcuts {
                 }
               })
               .catch(() => {});
-
-            pressKeysToCopyItemText(
-              entry.keepModKeys
-                ? entry.shortcut.split(" + ").filter((key) => isModKey(key))
-                : undefined,
-              this.gameConfig.showModsKey,
-            );
           } else if (
             entry.action.type === "ocr-text" &&
             entry.action.target === "heist-gems"
